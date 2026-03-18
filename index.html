@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Pixel Flip — Tap. Flip. Match. Survive.</title>
+  <meta name="description" content="One tap flips gravity. Match the color gate or die. A Game Boy-palette hyper-casual reflex game. Free to play in your browser.">
+  <meta name="keywords" content="pixel flip, hyper casual game, browser game, html5 game, tap game, game boy game, free online game">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0F380F">
+  <meta property="og:title" content="Pixel Flip">
+  <meta property="og:description" content="Tap to flip gravity. Match the gate color. How far can you go?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/pixel-merge/">
+  <meta property="og:image" content="https://balinti.github.io/pixel-merge/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pixel Flip">
+  <meta name="twitter:description" content="One tap. One block. Zero mercy. Play free now.">
+  <meta name="twitter:image" content="https://balinti.github.io/pixel-merge/preview.png">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0a0a;
+      display: flex; align-items: center; justify-content: center;
+      font-family: monospace;
+      overflow: hidden;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+    }
+    #c {
+      display: block;
+      width: 100%;
+      height: 100%;
+      filter: blur(0.4px) contrast(1.1);
+      image-rendering: pixelated;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+// Game Boy palette
+const GB = ['#9BBC0F','#8BAC0F','#306230','#0F380F'];
+const GB_N = [0x9BBC0F, 0x8BAC0F, 0x306230, 0x0F380F];
+
+function hexToRgb(h){ return [(h>>16)&255,(h>>8)&255,h&255]; }
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+let W, H, dpr;
+function resize(){
+  dpr = window.devicePixelRatio || 1;
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.scale(dpr, dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// State
+let state = 'start';
+let score, best, gatesCount, comboTier, comboIdx, grazeCount, mutationCount;
+let blockY, blockLane; // 0=top, 1=bottom
+let flipV; // current flip velocity
+let shakeAmt, shakeDur;
+let particles, fragments, stamps;
+let gates;
+let frameCount;
+let phase, scrollSpeed, gapH, spawnInterval;
+let nextSpawn;
+let deathTimer;
+let scanlineWipe; // {active, y, dir, onDone}
+let mutationFlash;
+let nearMissFlash;
+let personalBestZone;
+
+// Challenge param
+const urlParams = new URLSearchParams(location.search);
+const challengeTarget = parseInt(urlParams.get('challenge')) || 0;
+
+function getBest(){
+  return parseInt(localStorage.getItem('pf_best') || '0');
+}
+function saveBest(v){
+  localStorage.setItem('pf_best', v);
+}
+
+const COMBO_TIERS = [1,2,3,5,8];
+const LANE_Y_TOP = 0.28;
+const LANE_Y_BOT = 0.72;
+const BLOCK_SIZE = 22;
+const BLOCK_X = 0.22;
+
+function getPhase(g){
+  if(g < 9) return 0;
+  if(g < 21) return 1;
+  if(g < 41) return 2;
+  if(g < 66) return 3;
+  if(g < 100) return 4;
+  return 5;
+}
+
+function phaseParams(p){
+  // [scrollSpeed, gapH, spawnInterval]
+  return [
+    [3.0, 115, 118],
+    [4.2, 100, 98],
+    [5.5, 85, 78],
+    [6.5, 70, 65],
+    [7.5, 60, 55],
+    [8.5, 52, 52]
+  ][Math.min(p,5)];
+}
+
+function initGame(){
+  score = 0;
+  gatesCount = 0;
+  comboIdx = 0;
+  comboTier = COMBO_TIERS[0];
+  grazeCount = 0;
+  mutationCount = 0;
+  blockLane = 1; // start bottom
+  blockY = H * LANE_Y_BOT;
+  flipV = 0;
+  shakeAmt = 0; shakeDur = 0;
+  particles = [];
+  fragments = [];
+  stamps = [];
+  gates = [];
+  frameCount = 0;
+  phase = 0;
+  let pp = phaseParams(0);
+  scrollSpeed = pp[0]; gapH = pp[1]; spawnInterval = pp[2];
+  nextSpawn = 60;
+  deathTimer = 0;
+  scanlineWipe = null;
+  mutationFlash = 0;
+  nearMissFlash = 0;
+  personalBestZone = false;
+  best = getBest();
+  state = 'playing';
+}
+
+// Block color index (mutates every 7 gates)
+function blockColorIdx(){
+  return mutationCount % 4;
+}
+
+function blockColor(){
+  return GB[blockColorIdx()];
+}
+
+// Gate object: {x, topColor, botColor, ghost, flicker, flickerTimer, settled, passed, graze}
+function spawnGate(){
+  let p = getPhase(gatesCount);
+  let pp = phaseParams(p);
+  scrollSpeed = pp[0];
+  gapH = pp[1];
+  spawnInterval = pp[2];
+
+  // Randomly pick colors (not matching each other, from 2+ colors depending on phase)
+  let colorCount = p < 1 ? 2 : 4;
+  let bci = blockColorIdx();
+
+  let ghost = false;
+  if(p >= 2 && Math.random() < (p >= 5 ? 0.4 : 0.25)){
+    // Ghost gate: both panels = block color, solid (no gap — must thread center)
+    ghost = true;
+  }
+
+  let topC, botC;
+  if(ghost){
+    topC = bci; botC = bci;
+  } else {
+    // Ensure exactly one panel matches block color (for clarity)
+    let matchSide = Math.random() < 0.5 ? 'top' : 'bot';
+    let nonMatch = [];
+    for(let i=0;i<colorCount;i++) if(i!==bci) nonMatch.push(i);
+    let other = nonMatch[Math.floor(Math.random()*nonMatch.length)];
+    if(matchSide==='top'){ topC=bci; botC=other; }
+    else { topC=other; botC=bci; }
+  }
+
+  let flicker = (p >= 4) && !ghost && Math.random() < 0.5;
+
+  gates.push({
+    x: W + 40,
+    topColor: topC,
+    botColor: botC,
+    ghost,
+    flicker,
+    flickerTimer: 0,
+    flickerDone: false,
+    passed: false,
+    graze: false
+  });
+}
+
+function addParticles(x, y, color, count){
+  for(let i=0;i<count;i++){
+    let angle = Math.random()*Math.PI*2;
+    let spd = 1.5 + Math.random()*3;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle)*spd,
+      vy: Math.sin(angle)*spd,
+      color,
+      life: 1,
+      decay: 0.04 + Math.random()*0.03,
+      size: 2
+    });
+  }
+}
+
+function addShatter(x, y, color){
+  let count = 13 + Math.floor(Math.random()*5);
+  for(let i=0;i<count;i++){
+    let angle = Math.random()*Math.PI*2;
+    let spd = 2 + Math.random()*5;
+    fragments.push({
+      x, y,
+      vx: Math.cos(angle)*spd,
+      vy: Math.sin(angle)*spd - 3,
+      color,
+      life: 1,
+      decay: 0.015 + Math.random()*0.02,
+      grav: 0.3,
+      size: 3 + Math.floor(Math.random()*5)
+    });
+  }
+}
+
+function addStamp(text, x, y, size, color, dur){
+  stamps.push({text, x, y, size, color, life:1, decay:1/dur});
+}
+
+function triggerShake(amp, dur){
+  if(amp > shakeAmt){ shakeAmt = amp; shakeDur = dur; }
+}
+
+function triggerScanlineWipe(onDone){
+  scanlineWipe = {y:0, onDone};
+}
+
+let phosphorTrail = []; // [{x,y,age}]
+
+function update(){
+  if(state !== 'playing') return;
+
+  frameCount++;
+
+  // Personal best zone
+  if(!personalBestZone && best > 0 && score >= best - 3 && score < best){
+    personalBestZone = true;
+  }
+
+  // Block flip physics
+  let targetY = blockLane === 0 ? H * LANE_Y_TOP : H * LANE_Y_BOT;
+  let dy = targetY - blockY;
+  flipV += dy * 0.18;
+  flipV *= 0.72;
+  blockY += flipV;
+
+  // Phosphor trail
+  phosphorTrail.unshift({x: W * BLOCK_X, y: blockY, age: 0});
+  if(phosphorTrail.length > 7) phosphorTrail.pop();
+  phosphorTrail.forEach(t => t.age++);
+
+  // Spawn gates
+  nextSpawn--;
+  if(nextSpawn <= 0){
+    spawnGate();
+    let pp = phaseParams(getPhase(gatesCount));
+    nextSpawn = pp[2];
+  }
+
+  // Update gates
+  for(let i = gates.length-1; i >= 0; i--){
+    let g = gates[i];
+    g.x -= scrollSpeed;
+
+    // Flicker logic: gate flashes wrong color when ~130px out, settles 0.3s before passing
+    if(g.flicker && !g.flickerDone && g.x < W*0.5 + 130 && g.x > W*0.5 + 20){
+      g.flickerTimer++;
+      if(g.flickerTimer < 18){ // ~0.3s at 60fps
+        // swap colors temporarily
+        g._flickTopC = (g.topColor + 1) % 4;
+        g._flickBotC = (g.botColor + 1) % 4;
+        g._flickering = true;
+      } else {
+        g._flickering = false;
+        g.flickerDone = true;
+      }
+    }
+
+    let gateX = W * 0.5;
+    let halfGap = gapH / 2;
+    let midY = H * 0.5;
+
+    // Gate passes block position
+    if(!g.passed && g.x + 20 < W * BLOCK_X){
+      let bci = blockColorIdx();
+      let topC = (g._flickering ? g._flickTopC : g.topColor);
+      let botC = (g._flickering ? g._flickBotC : g.botColor);
+      let matchC = blockLane === 0 ? topC : botC;
+
+      if(g.ghost){
+        // Ghost gate: block must be in gap (center zone)
+        let blockAbsY = blockY;
+        let gapTop = midY - halfGap;
+        let gapBot = midY + halfGap;
+        if(blockAbsY > gapTop - 5 && blockAbsY < gapBot + 5){
+          // Survived ghost
+          onCorrect(g);
+        } else {
+          onDeath();
+          return;
+        }
+      } else if(matchC === bci){
+        onCorrect(g);
+      } else {
+        // Check graze (block is near center gap)
+        let gapTop = midY - halfGap;
+        let gapBot = midY + halfGap;
+        if(blockY > gapTop - 8 && blockY < gapBot + 8){
+          onGraze(g);
+        } else {
+          onDeath();
+          return;
+        }
+      }
+    }
+
+    if(g.x < -80) gates.splice(i, 1);
+  }
+
+  // Particles
+  for(let i=particles.length-1;i>=0;i--){
+    let p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.92; p.vy *= 0.92;
+    p.life -= p.decay;
+    if(p.life <= 0) particles.splice(i,1);
+  }
+
+  // Fragments
+  for(let i=fragments.length-1;i>=0;i--){
+    let f = fragments[i];
+    f.x += f.vx; f.y += f.vy;
+    f.vy += f.grav;
+    f.life -= f.decay;
+    if(f.life <= 0) fragments.splice(i,1);
+  }
+
+  // Stamps
+  for(let i=stamps.length-1;i>=0;i--){
+    stamps[i].life -= stamps[i].decay;
+    if(stamps[i].life <= 0) stamps.splice(i,1);
+  }
+
+  // Shake decay
+  if(shakeDur > 0){ shakeDur--; shakeAmt *= 0.85; }
+  else shakeAmt = 0;
+
+  // Near-miss flash decay
+  if(nearMissFlash > 0) nearMissFlash -= 0.08;
+  if(mutationFlash > 0) mutationFlash -= 0.05;
+
+  // Scanline wipe
+  if(scanlineWipe){
+    scanlineWipe.y += H / 12;
+    if(scanlineWipe.y >= H){
+      let cb = scanlineWipe.onDone;
+      scanlineWipe = null;
+      if(cb) cb();
+    }
+  }
+}
+
+function onCorrect(g){
+  g.passed = true;
+  gatesCount++;
+  score++;
+
+  // Phase check
+  let newPhase = getPhase(gatesCount);
+  if(newPhase > phase){
+    phase = newPhase;
+    addStamp(phaseLabel(phase), W*0.5, H*0.35, 18, GB[1], 50);
+    triggerScanlineWipe(null);
+  }
+
+  // Mutation every 7 gates
+  if(gatesCount % 7 === 0){
+    mutationCount++;
+    addStamp('MUTATION ×'+mutationCount, W*0.5, H*0.4, 16, GB[0], 55);
+    triggerScanlineWipe(null);
+    mutationFlash = 1;
+  }
+
+  // Combo
+  comboIdx = Math.min(comboIdx + 1, COMBO_TIERS.length - 1);
+  let newTier = COMBO_TIERS[comboIdx];
+  if(newTier > comboTier){
+    comboTier = newTier;
+    addStamp('×'+comboTier, W*0.5, H*0.55, 22, GB[0], 45);
+  }
+
+  addParticles(W * BLOCK_X, blockY, blockColor(), 8);
+  addStamp(''+score, W * BLOCK_X + 30, blockY - 20, 14, GB[1], 30);
+
+  // Personal best check
+  if(score > best){
+    best = score;
+    saveBest(best);
+  }
+}
+
+function onGraze(g){
+  g.passed = true;
+  g.graze = true;
+  grazeCount++;
+  nearMissFlash = 1;
+  triggerShake(2, 3);
+  addStamp('GRAZE', W*0.5, H*0.45, 16, GB[0], 40);
+  // Combo doesn't reset on graze
+}
+
+function onDeath(){
+  state = 'dying';
+  deathTimer = 80;
+  addShatter(W * BLOCK_X, blockY, blockColor());
+  triggerShake(6, 8);
+  if(score > best){ best = score; saveBest(best); }
+  // Combo resets
+  comboIdx = 0; comboTier = COMBO_TIERS[0];
+}
+
+function phaseLabel(p){
+  return ['','SPEED UP','GHOSTS AHEAD','DOUBLE GATES','FAKE FLICKER','PANIC MODE'][p] || '';
+}
+
+function updateDying(){
+  deathTimer--;
+  // Update fragments
+  for(let i=fragments.length-1;i>=0;i--){
+    let f=fragments[i];
+    f.x+=f.vx; f.y+=f.vy; f.vy+=f.grav; f.life-=f.decay;
+    if(f.life<=0) fragments.splice(i,1);
+  }
+  for(let i=stamps.length-1;i>=0;i--){
+    stamps[i].life -= stamps[i].decay;
+    if(stamps[i].life <= 0) stamps.splice(i,1);
+  }
+  if(shakeDur>0){shakeDur--;shakeAmt*=0.85;}
+  if(deathTimer <= 0) state = 'gameover';
+}
+
+// Draw
+function drawScanlines(){
+  ctx.save();
+  ctx.globalAlpha = 0.06;
+  for(let y=0;y<H;y+=2){
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,y,W,1);
+  }
+  ctx.restore();
+}
+
+function drawBg(){
+  // Scrolling grid parallax
+  ctx.fillStyle = '#0F380F';
+  ctx.fillRect(0,0,W,H);
+
+  ctx.save();
+  ctx.globalAlpha = 0.07;
+  ctx.strokeStyle = '#306230';
+  ctx.lineWidth = 1;
+  let gridOff = (frameCount * scrollSpeed * 0.5) % 40;
+  for(let x = -gridOff; x < W; x += 40){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+  }
+  for(let y=0;y<H;y+=40){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawGates(){
+  let midY = H * 0.5;
+  for(let g of gates){
+    let halfGap = gapH / 2;
+    let topC = (g._flickering ? g._flickTopC : g.topColor);
+    let botC = (g._flickering ? g._flickBotC : g.botColor);
+    let gw = 28;
+
+    if(g.ghost){
+      // Both panels, narrow center gap visible
+      ctx.fillStyle = GB[topC];
+      ctx.fillRect(g.x - gw/2, 0, gw, midY - halfGap);
+      ctx.fillStyle = GB[botC];
+      ctx.fillRect(g.x - gw/2, midY + halfGap, gw, H - (midY + halfGap));
+      // Ghost overlay (dashed feel)
+      ctx.save();
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = GB[topC];
+      ctx.fillRect(g.x - gw/2, midY - halfGap, gw, gapH);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = GB[topC];
+      ctx.fillRect(g.x - gw/2, 0, gw, midY - halfGap);
+      ctx.fillStyle = GB[botC];
+      ctx.fillRect(g.x - gw/2, midY + halfGap, gw, H - (midY + halfGap));
+    }
+
+    // Pixel border
+    ctx.strokeStyle = GB[0];
+    ctx.lineWidth = 2;
+    ctx.strokeRect(g.x - gw/2, 0, gw, midY - halfGap);
+    ctx.strokeRect(g.x - gw/2, midY + halfGap, gw, H - (midY + halfGap));
+  }
+}
+
+function drawBlock(){
+  if(state === 'dying' || state === 'gameover') return;
+  let bx = W * BLOCK_X;
+
+  // Phosphor trail
+  for(let i=phosphorTrail.length-1;i>=1;i--){
+    let t = phosphorTrail[i];
+    ctx.save();
+    ctx.globalAlpha = (1 - t.age/7) * 0.4;
+    ctx.fillStyle = blockColor();
+    ctx.fillRect(bx - BLOCK_SIZE/2, t.y - BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+    ctx.restore();
+  }
+
+  // Block
+  ctx.fillStyle = blockColor();
+  ctx.fillRect(bx - BLOCK_SIZE/2, blockY - BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+
+  // Pixel border
+  ctx.strokeStyle = GB[0];
+  ctx.lineWidth = 2;
+  ctx.strokeRect(bx - BLOCK_SIZE/2, blockY - BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+
+  // Mutation flash dither
+  if(mutationFlash > 0){
+    ctx.save();
+    ctx.globalAlpha = mutationFlash * 0.6;
+    ctx.fillStyle = GB[3];
+    for(let dx=0;dx<BLOCK_SIZE;dx+=4){
+      for(let dy=0;dy<BLOCK_SIZE;dy+=4){
+        if((dx+dy)%8===0) ctx.fillRect(bx - BLOCK_SIZE/2+dx, blockY - BLOCK_SIZE/2+dy, 2, 2);
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function drawParticles(){
+  for(let p of particles){
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x-p.size/2, p.y-p.size/2, p.size, p.size);
+    ctx.restore();
+  }
+}
+
+function drawFragments(){
+  for(let f of fragments){
+    ctx.save();
+    ctx.globalAlpha = f.life;
+    ctx.fillStyle = f.color;
+    ctx.fillRect(f.x-f.size/2, f.y-f.size/2, f.size, f.size);
+    ctx.restore();
+  }
+}
+
+function drawStamps(){
+  for(let s of stamps){
+    ctx.save();
+    ctx.globalAlpha = s.life;
+    ctx.fillStyle = s.color;
+    ctx.font = 'bold '+s.size+'px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(s.text, s.x, s.y - (1-s.life)*20);
+    ctx.restore();
+  }
+}
+
+function drawHUD(){
+  // Score
+  ctx.fillStyle = GB[0];
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(score, 12, 14);
+
+  // Best
+  ctx.font = '12px monospace';
+  ctx.fillStyle = GB[2];
+  ctx.fillText('BEST '+best, 12, 38);
+
+  // Combo
+  if(comboIdx > 0){
+    ctx.font = 'bold 14px monospace';
+    ctx.fillStyle = GB[1];
+    ctx.textAlign = 'right';
+    ctx.fillText('×'+COMBO_TIERS[comboIdx], W-12, 14);
+  }
+
+  // Challenge target
+  if(challengeTarget > 0 && score <= challengeTarget){
+    ctx.font = '11px monospace';
+    ctx.fillStyle = GB[1];
+    ctx.textAlign = 'center';
+    ctx.fillText('BEAT: '+challengeTarget, W*0.5, 14);
+  }
+
+  // Personal best zone pulse
+  if(personalBestZone && score < best){
+    ctx.save();
+    ctx.globalAlpha = 0.5 + 0.5*Math.sin(frameCount*0.2);
+    ctx.font = '11px monospace';
+    ctx.fillStyle = GB[0];
+    ctx.textAlign = 'center';
+    ctx.fillText('PERSONAL BEST ZONE', W*0.5, H - 20);
+    ctx.restore();
+  }
+
+  // Block color indicator
+  ctx.fillStyle = blockColor();
+  ctx.strokeStyle = GB[3];
+  ctx.lineWidth = 1.5;
+  let indX = W - 20, indY = H - 20;
+  ctx.fillRect(indX-8, indY-8, 16, 16);
+  ctx.strokeRect(indX-8, indY-8, 16, 16);
+}
+
+function drawNearMissFlash(){
+  if(nearMissFlash > 0){
+    ctx.save();
+    ctx.globalAlpha = nearMissFlash * 0.7;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+  }
+}
+
+function drawScanlineWipe(){
+  if(scanlineWipe){
+    ctx.save();
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = GB[0];
+    ctx.fillRect(0, 0, W, scanlineWipe.y);
+    ctx.restore();
+  }
+}
+
+function drawDeathDesaturate(){
+  if(state === 'dying'){
+    let t = 1 - deathTimer/80;
+    ctx.save();
+    ctx.globalAlpha = t * 0.7;
+    ctx.fillStyle = GB[3];
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+  }
+}
+
+function pixelText(text, x, y, size, color, alpha){
+  ctx.save();
+  ctx.globalAlpha = alpha !== undefined ? alpha : 1;
+  ctx.fillStyle = color || GB[0];
+  ctx.font = 'bold '+size+'px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawStart(){
+  drawBg();
+  drawScanlines();
+
+  pixelText('PIXEL FLIP', W*0.5, H*0.3, 28, GB[0]);
+  pixelText('TAP TO FLIP GRAVITY', W*0.5, H*0.42, 13, GB[1]);
+  pixelText('MATCH THE GATE COLOR', W*0.5, H*0.48, 13, GB[2]);
+
+  // Animated block demo
+  let demoY = H*0.6 + Math.sin(frameCount*0.06)*20;
+  ctx.fillStyle = GB[blockColorIdx()];
+  ctx.fillRect(W*0.5-11, demoY-11, 22, 22);
+  ctx.strokeStyle = GB[3]; ctx.lineWidth=2;
+  ctx.strokeRect(W*0.5-11, demoY-11, 22, 22);
+
+  let blink = Math.floor(frameCount/25)%2===0;
+  if(blink) pixelText('TAP TO START', W*0.5, H*0.82, 15, GB[1]);
+
+  if(challengeTarget > 0){
+    pixelText('CHALLENGE: BEAT '+challengeTarget, W*0.5, H*0.72, 12, GB[2]);
+  }
+
+  if(best > 0){
+    pixelText('BEST: '+best, W*0.5, H*0.9, 12, GB[2]);
+  }
+}
+
+let goRevealTimer = 0;
+let goScore = 0;
+function drawGameOver(){
+  drawBg();
+  drawScanlines();
+  drawFragments();
+  drawParticles();
+
+  goRevealTimer++;
+  let sc = Math.min(goRevealTimer / 36, 1); // 0-1 over 36 frames (~0.6s)
+
+  pixelText('GAME OVER', W*0.5, H*0.18, 22, GB[0]);
+
+  // Score typewriter
+  let showScore = Math.floor(goScore * sc);
+  pixelText(''+showScore, W*0.5, H*0.32, 40, GB[1]);
+  pixelText('BEST: '+best, W*0.5, H*0.44, 14, GB[2]);
+
+  if(mutationCount > 0){
+    pixelText('MUTATION ×'+mutationCount+' REACHED', W*0.5, H*0.52, 11, GB[1]);
+  }
+  if(grazeCount > 0){
+    pixelText(grazeCount+' GRAZE'+(grazeCount>1?'S':'')+' — CLUTCH', W*0.5, H*0.58, 11, GB[2]);
+  }
+
+  // Retry
+  let blink = Math.floor(goRevealTimer/20)%2===0;
+  ctx.save();
+  ctx.fillStyle = GB[0];
+  ctx.fillRect(W*0.1, H*0.67, W*0.8, 44);
+  ctx.restore();
+  if(blink || goRevealTimer > 40){
+    pixelText('RETRY', W*0.5, H*0.67+22, 16, GB[3]);
+  }
+
+  // Share
+  ctx.save();
+  ctx.fillStyle = GB[2];
+  ctx.fillRect(W*0.1, H*0.77, W*0.8, 36);
+  ctx.restore();
+  pixelText('CHALLENGE '+goScore, W*0.5, H*0.77+18, 13, GB[3]);
+
+  if(sc >= 1 && goRevealTimer % 30 < 15){
+    pixelText('TAP ANYWHERE TO RETRY', W*0.5, H*0.92, 10, GB[1]);
+  }
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+
+  let sx=0,sy=0;
+  if(shakeAmt > 0.5){
+    sx = (Math.random()-0.5)*shakeAmt*2;
+    sy = (Math.random()-0.5)*shakeAmt*2;
+    ctx.save();
+    ctx.translate(sx,sy);
+  }
+
+  if(state==='start'){
+    frameCount++;
+    drawStart();
+  } else if(state==='playing'){
+    drawBg();
+    drawGates();
+    drawBlock();
+    drawParticles();
+    drawFragments();
+    drawStamps();
+    drawHUD();
+    drawNearMissFlash();
+    drawScanlineWipe();
+    drawScanlines();
+  } else if(state==='dying'){
+    drawBg();
+    drawGates();
+    drawFragments();
+    drawParticles();
+    drawStamps();
+    drawHUD();
+    drawDeathDesaturate();
+    drawScanlines();
+  } else if(state==='gameover'){
+    drawGameOver();
+  }
+
+  if(shakeAmt > 0.5) ctx.restore();
+
+  // Constant scanline overlay
+  if(state !== 'gameover' && state !== 'start'){
+    drawScanlines();
+  }
+}
+
+function loop(){
+  if(state==='playing') update();
+  else if(state==='dying') updateDying();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+function onTap(e){
+  e.preventDefault();
+  if(state==='start'){
+    initGame();
+    return;
+  }
+  if(state==='gameover'){
+    // Check share button area
+    if(e.type === 'pointerdown'){
+      let rect = canvas.getBoundingClientRect();
+      let cy = (e.clientY - rect.top) / rect.height * H;
+      let cx = (e.clientX - rect.left) / rect.width * W;
+      if(cy > H*0.77 && cy < H*0.77+36 && cx > W*0.1 && cx < W*0.9){
+        shareScore();
+        return;
+      }
+    }
+    goRevealTimer = 0;
+    goScore = score;
+    initGame();
+    return;
+  }
+  if(state==='playing'){
+    blockLane = blockLane === 0 ? 1 : 0;
+  }
+}
+
+function shareScore(){
+  let url = location.href.split('?')[0] + '?challenge=' + goScore;
+  let text = 'I survived '+goScore+' gates in PIXEL FLIP! Can you beat me? ' + url;
+  if(navigator.share){
+    navigator.share({title:'Pixel Flip', text:text, url:url}).catch(()=>{});
+  } else {
+    try {
+      navigator.clipboard.writeText(url);
+      addStamp('LINK COPIED!', W*0.5, H*0.7, 14, GB[0], 50);
+    } catch(e){}
+  }
+}
+
+canvas.addEventListener('pointerdown', onTap, {passive:false});
+document.addEventListener('keydown', function(e){
+  if(e.code==='Space'||e.code==='Enter'){
+    e.preventDefault();
+    if(state==='playing') blockLane = blockLane===0?1:0;
+    else if(state==='start') initGame();
+    else if(state==='gameover'){ goRevealTimer=0; goScore=score; initGame(); }
+  }
+});
+
+// Init goScore on first gameover
+let _origOnDeath = onDeath;
+
+loop();
+})();
+</script>
+</body>
+</html>
